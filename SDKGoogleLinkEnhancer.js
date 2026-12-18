@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name         WME Utils - SDK Google Link Enhancer
 // @namespace    WazeDev
-// @version      2026.12.15.1
+// @version      2026.12.18.0
 // @description  Adds some extra WME functionality related to Google place links.
 // @author       WazeDev group
 // @include      /^https:\/\/(www|beta)\.waze\.com\/(?!user\/)(.{2,6}\/)?editor\/?.*$/
@@ -66,6 +66,8 @@ const SDKGoogleLinkEnhancer = (() => {
         #ptFeature;
         #lineFeature;
         #timeoutID = -1;
+        #layerReady = null;               // promise from #initLayer; drawing waits on it
+        #processRunId = 0;                // increments each #doProcessPlaces pass; stale passes stop
         #processDebounceID = -1;          // debounce timer handle for #processPlaces
         #prefetchQueue = [];               // IDs waiting to be dispatched to Google API
         #prefetchInflight = 0;             // count of in-flight getDetails requests
@@ -215,7 +217,6 @@ const SDKGoogleLinkEnhancer = (() => {
             this.trf = trf;
             this.#mapLayer = layerName;
             this.linkCache = new GooglePlaceCache();
-            this.#initLayer();
             this.sdk.Events.on({
                 eventName: "wme-map-data-loaded",
                 eventHandler: () => {
@@ -258,46 +259,69 @@ const SDKGoogleLinkEnhancer = (() => {
                 };
             })(jQuery);
             /* eslint-enable wrap-iife, func-names, object-shorthand */
+            // Layer setup is async. Drawing waits on #layerReady, so features are never added before the layer exists.
+            this.#layerReady = this.#initLayer().catch((e) => this.#logError(e));
             // In case a place is already selected on load.
-            let currentSelection;
-            try { currentSelection = this.sdk.Editing.getSelection(); } catch (e) { currentSelection = null; }
-            if (currentSelection?.ids?.length && currentSelection.objectType === "venue") {
-                this.#formatLinkElements();
-            }
+            this.#startup().catch((e) => this.#logError(e));
             this.sdk.Events.on({
                 eventName: "wme-selection-changed",
-                eventHandler: this.#onWmeSelectionChanged.bind(this),
+                eventHandler: () => this.#onWmeSelectionChanged().catch((e) => this.#logError(e)),
             });
             this.sdk.Events.on({
                 eventName: "wme-layer-checkbox-toggled",
-                eventHandler: (payload) => {
-                    if (payload.name === this.#mapLayer) {
-                        if (payload.checked) {
-                            // Layer re-shown: redraw rings from cache (no new API calls needed).
-                            this.#processPlaces();
-                        } else {
-                            // Layer hidden: clear features but keep GLE running so sidebar
-                            // colouring, hover line, and API interception continue to work.
-                            this.sdk.Map.removeAllFeaturesFromLayer({ layerName: this.#mapLayer });
+                eventHandler: async (payload) => {
+                    try {
+                        if (payload.name === this.#mapLayer) {
+                            if (payload.checked) {
+                                // Layer re-shown: redraw rings from cache (no new API calls needed).
+                                this.#processPlaces();
+                            } else {
+                                // Layer hidden: clear features but keep GLE running so sidebar
+                                // colouring, hover line, and API interception continue to work.
+                                await this.sdk.Map.removeAllFeaturesFromLayer({ layerName: this.#mapLayer });
+                            }
                         }
+                    } catch (e) {
+                        this.#logError(e);
                     }
                 },
             });
         }
-        #initLayer() {
-            this.sdk.Map.addLayer({
-                layerName: this.#mapLayer,
-                styleContext: this.#styleConfig.styleContext,
-                styleRules: this.#styleConfig.styleRules,
-            });
-            this.sdk.Map.setLayerOpacity({ layerName: this.#mapLayer, opacity: 0.8 });
-            this.sdk.LayerSwitcher.addLayerCheckbox({ name: this.#mapLayer, isChecked: true });
+        async #startup() {
+            // In case a place is already selected on load.
+            let currentSelection;
+            try { currentSelection = await this.sdk.Editing.getSelection(); } catch (e) { currentSelection = null; }
+            if (currentSelection?.ids?.length && currentSelection.objectType === "venue") {
+                await this.#formatLinkElements();
+            }
         }
-        #onWmeSelectionChanged() {
+        async #initLayer() {
+            // The layer and its checkbox survive a script reload in the same page, so creating them again can fail.
+            // Log and continue: the existing layer is reused and cleared on the next processing pass.
+            const steps = [
+                ["addLayer", () => this.sdk.Map.addLayer({
+                    layerName: this.#mapLayer,
+                    styleContext: this.#styleConfig.styleContext,
+                    styleRules: this.#styleConfig.styleRules,
+                })],
+                ["setLayerOpacity", () => this.sdk.Map.setLayerOpacity({ layerName: this.#mapLayer, opacity: 0.8 })],
+                ["addLayerCheckbox", () => this.sdk.LayerSwitcher.addLayerCheckbox({ name: this.#mapLayer, isChecked: true })],
+            ];
+            for (const [label, step] of steps) {
+                try {
+                    await step();
+                } catch (e) {
+                    // Already-existing layer/checkbox is expected on a re-run in the same page; anything else is a real error.
+                    if (e?.name === "InvalidStateError") console.warn(`PIE (Google Link Enhancer): ${label} skipped; "${this.#mapLayer}" already exists.`);
+                    else console.error(`PIE (Google Link Enhancer): ${label} failed for "${this.#mapLayer}".`, e);
+                }
+            }
+        }
+        async #onWmeSelectionChanged() {
             if (this.#enabled) {
-                this.#destroyPoint();
+                await this.#destroyPoint();
                 let selected;
-                try { selected = this.sdk.Editing.getSelection(); } catch (e) { return; }
+                try { selected = await this.sdk.Editing.getSelection(); } catch (e) { return; }
                 if (selected?.objectType === "venue") {
                     // The setTimeout is necessary (in beta WME currently, at least) to allow the
                     // panel UI DOM to update after a place is selected.
@@ -311,7 +335,7 @@ const SDKGoogleLinkEnhancer = (() => {
                 $("#map").on("mouseenter", null, this, _a.#onMapMouseenter);
                 this.#venueChangeHandler = (payload) => {
                     if (payload.dataModelName === "venues") {
-                        this.#formatLinkElements();
+                        this.#formatLinkElements().catch((e) => this.#logError(e));
                     }
                 };
                 this.sdk.Events.on({
@@ -322,7 +346,7 @@ const SDKGoogleLinkEnhancer = (() => {
                 this.#processPlaces();
             }
         }
-        disable() {
+        async disable() {
             if (this.#enabled) {
                 $("#map").off("mouseenter", _a.#onMapMouseenter);
                 if (this.#venueChangeHandler) {
@@ -337,7 +361,11 @@ const SDKGoogleLinkEnhancer = (() => {
                     this.#processDebounceID = -1;
                 }
                 this.#enabled = false;
-                this.sdk.Map.removeAllFeaturesFromLayer({ layerName: this.#mapLayer });
+                try {
+                    await this.sdk.Map.removeAllFeaturesFromLayer({ layerName: this.#mapLayer });
+                } catch (e) {
+                    this.#logError(e);
+                }
             }
         }
         // The distance (in meters) before flagging a Waze place that is too far from the linked Google place.
@@ -394,143 +422,149 @@ const SDKGoogleLinkEnhancer = (() => {
                 this.#doProcessPlaces();
             }, 150);
         }
-        #doProcessPlaces() {
+        async #doProcessPlaces() {
+            // Passes can overlap now that SDK calls are awaited. A pass that finds a newer one started stops,
+            // so features from two passes never mix on the layer.
+            const runId = ++this.#processRunId;
             try {
-                    // Only draw map rings when the layer is visible in the Map Layers panel.
-                    // Always clear first (even when hidden) so in-flight API responses can't
-                    // ghost features back onto a layer the user has just hidden.
-                    // Prefetch always runs so the cache stays warm and rings reappear instantly
-                    // when the layer is re-shown, without needing new API calls.
-                    const layerVisible = this.sdk.LayerSwitcher.isLayerCheckboxChecked({ name: this.#mapLayer });
-                    // Get a list of already-linked id's
-                    const existingLinks = SDKGoogleLinkEnhancer.#getExistingLinks(this.sdk);
-                    this.sdk.Map.removeAllFeaturesFromLayer({ layerName: this.#mapLayer });
-                    const drawnLinks = [];
-                    // Clear stale queue entries from previous viewport before building uncachedIds.
-                    this.#prefetchQueue = [];
-                    const objectIds = [];
-                    for (const venue of this.sdk.DataModel.Venues.getAll()) {
-                        objectIds.push(venue.id);
-                    }
-                    const uncachedIds = new Set();
-                    for (const objId of objectIds) {
-                        const promises = [];
-                        const venue = this.sdk.DataModel.Venues.getById({ venueId: objId.toString() });
-                        if (venue === null)
-                            continue;
-                        for (const provID of venue.externalProviderIds) {
-                            const id = provID;
-                            if (!this.linkCache.cache.has(id) && !this.linkCache.pendingPromises.has(id)) {
-                                uncachedIds.add(id);
-                            }
-                            // Check for duplicate links
-                            const linkInfo = existingLinks[id];
-                            if (linkInfo?.count > 1) {
-                                const geometry = venue.geometry;
-                                const width = _a.isPointVenue(venue) ? 4 : 12;
-                                const color = "#fb8d00";
-                                const features = [
-                                    geometry.type === "Point"
-                                        ? this.trf.point(geometry.coordinates, {
-                                            styleName: "venueStyle",
-                                            style: {
-                                                strokeWidth: width,
-                                                strokeColor: color,
-                                                pointRadius: 15,
-                                            },
-                                        }, { id: `venue_${geometry.toString()}` })
-                                        : this.trf.polygon(geometry.coordinates, {
-                                            styleName: "venueStyle",
-                                            style: {
-                                                strokeColor: color,
-                                                strokeWidth: width,
-                                            },
-                                        }, { id: `polyvenue_${geometry.toString()}` }),
-                                ];
-                                const lineStart = this.trf.centroid(geometry);
-                                for (const linkVenue of linkInfo.venues) {
-                                    if (linkVenue !== venue &&
-                                        !drawnLinks.some((dl) => (dl[0] === venue && dl[1] === linkVenue) ||
-                                            (dl[0] === linkVenue && dl[1] === venue))) {
-                                        const endPoint = this.trf.centroid(linkVenue.geometry);
-                                        features.push(this.trf.lineString([lineStart.geometry.coordinates, endPoint.geometry.coordinates], {
-                                            styleName: "lineStyle",
-                                            style: {
-                                                strokeWidth: 4,
-                                                strokeColor: color,
-                                                strokeDashstyle: "12 12",
-                                            },
-                                        }, { id: `ls_${lineStart.geometry.toString()}_${endPoint.geometry.toString()}` }));
-                                        drawnLinks.push([venue, linkVenue]);
-                                    }
-                                }
-                                if (layerVisible) {
-                                    this.sdk.Map.addFeaturesToLayer({ features: features, layerName: this.#mapLayer });
-                                }
-                            }
-                            promises.push(this.linkCache.getPlace(id));
+                await this.#layerReady;
+                // Only draw map rings when the layer is visible in the Map Layers panel.
+                // Always clear first (even when hidden) so in-flight API responses can't
+                // ghost features back onto a layer the user has just hidden.
+                // Prefetch always runs so the cache stays warm and rings reappear instantly
+                // when the layer is re-shown, without needing new API calls.
+                const layerVisible = await this.sdk.LayerSwitcher.isLayerCheckboxChecked({ name: this.#mapLayer });
+                // Get a list of already-linked id's
+                const existingLinks = await SDKGoogleLinkEnhancer.#getExistingLinks(this.sdk);
+                await this.sdk.Map.removeAllFeaturesFromLayer({ layerName: this.#mapLayer });
+                const drawnLinks = [];
+                // Clear stale queue entries from previous viewport before building uncachedIds.
+                this.#prefetchQueue = [];
+                const objectIds = [];
+                for (const venue of await this.sdk.DataModel.Venues.getAll()) {
+                    objectIds.push(venue.id);
+                }
+                const uncachedIds = new Set();
+                for (const objId of objectIds) {
+                    if (runId !== this.#processRunId) return;
+                    const promises = [];
+                    const venue = await this.sdk.DataModel.Venues.getById({ venueId: objId.toString() });
+                    if (venue === null)
+                        continue;
+                    for (const provID of venue.externalProviderIds) {
+                        const id = provID;
+                        if (!this.linkCache.cache.has(id) && !this.linkCache.pendingPromises.has(id)) {
+                            uncachedIds.add(id);
                         }
-                        // Process all results of link lookups and add a highlight feature if needed.
-                        Promise.all(promises).then((results) => {
-                            let strokeColor = null;
-                            let strokeDashStyle = "solid";
-                            if (!this.#DISABLE_CLOSED_PLACES && results.some((res) => res.permclosed)) {
-                                if (/^(\[|\()?(permanently )?closed(\]|\)| -)/i.test(venue.name) ||
-                                    /(\(|- |\[)(permanently )?closed(\)|\])?$/i.test(venue.name)) {
-                                    strokeDashStyle = _a.isPointVenue(venue) ? "2 6" : "2 16";
+                        // Check for duplicate links
+                        const linkInfo = existingLinks[id];
+                        if (linkInfo?.count > 1) {
+                            const geometry = venue.geometry;
+                            const width = _a.isPointVenue(venue) ? 4 : 12;
+                            const color = "#fb8d00";
+                            const features = [
+                                geometry.type === "Point"
+                                    ? this.trf.point(geometry.coordinates, {
+                                        styleName: "venueStyle",
+                                        style: {
+                                            strokeWidth: width,
+                                            strokeColor: color,
+                                            pointRadius: 15,
+                                        },
+                                    }, { id: `venue_${geometry.toString()}` })
+                                    : this.trf.polygon(geometry.coordinates, {
+                                        styleName: "venueStyle",
+                                        style: {
+                                            strokeColor: color,
+                                            strokeWidth: width,
+                                        },
+                                    }, { id: `polyvenue_${geometry.toString()}` }),
+                            ];
+                            const lineStart = this.trf.centroid(geometry);
+                            for (const linkVenue of linkInfo.venues) {
+                                if (linkVenue !== venue &&
+                                    !drawnLinks.some((dl) => (dl[0] === venue && dl[1] === linkVenue) ||
+                                        (dl[0] === linkVenue && dl[1] === venue))) {
+                                    const endPoint = this.trf.centroid(linkVenue.geometry);
+                                    features.push(this.trf.lineString([lineStart.geometry.coordinates, endPoint.geometry.coordinates], {
+                                        styleName: "lineStyle",
+                                        style: {
+                                            strokeWidth: 4,
+                                            strokeColor: color,
+                                            strokeDashstyle: "12 12",
+                                        },
+                                    }, { id: `ls_${lineStart.geometry.toString()}_${endPoint.geometry.toString()}` }));
+                                    drawnLinks.push([venue, linkVenue]);
                                 }
-                                strokeColor = "#F00";
                             }
-                            else if (results.some((res) => this.#isLinkTooFar(res, venue))) {
-                                strokeColor = "#0FF";
+                            if (layerVisible) {
+                                await this.sdk.Map.addFeaturesToLayer({ features: features, layerName: this.#mapLayer });
                             }
-                            else if (!this.#DISABLE_CLOSED_PLACES &&
-                                this.#showTempClosedPOIs &&
-                                results.some((res) => res.tempclosed)) {
-                                if (/^(\[|\()?(temporarily )?closed(\]|\)| -)/i.test(venue.name) ||
-                                    /(\(|- |\[)(temporarily )?closed(\)|\])?$/i.test(venue.name)) {
-                                    strokeDashStyle = _a.isPointVenue(venue) ? "2 6" : "2 16";
-                                }
-                                strokeColor = "#FD3";
-                            }
-                            else if (results.some((res) => res.notFound)) {
-                                strokeColor = "#F0F";
-                            }
-                            if (strokeColor && layerVisible) {
-                                const style = {
-                                    strokeWidth: _a.isPointVenue(venue) ? 4 : 12,
-                                    strokeColor,
-                                    strokeDashStyle,
-                                    pointRadius: 15,
-                                };
-                                const feature = _a.isPointVenue(venue)
-                                    ? this.trf.point(venue.geometry.coordinates, {
-                                        styleName: "placeStyle",
-                                        style: style,
-                                    }, { id: `place_${venue.id}` })
-                                    : this.trf.polygon(venue.geometry.coordinates, {
-                                        styleName: "placeStyle",
-                                        style: style,
-                                    }, { id: `place_${venue.id}` });
-                                this.sdk.Map.addFeaturesToLayer({ features: [feature], layerName: this.#mapLayer });
-                            }
-                        }).catch(() => {
-                            // Timeout: Google hasn't called getDetails for this venue yet — suppress silently.
-                        });
+                        }
+                        promises.push(this.linkCache.getPlace(id));
                     }
-                    // Proactively fetch Google data for venues not yet in cache.
-                    // When responses arrive the interceptor populates the cache and
-                    // triggers another #processPlaces pass to render the highlights.
-                    // Skip prefetch when the layer is hidden — sidebar coloring works
-                    // reactively via the interceptor, so there's no benefit fetching
-                    // data for rings that aren't being displayed.
-                    if (layerVisible) {
-                        this.#prefetchPlaceData([...uncachedIds]);
-                    }
+                    // Process all results of link lookups and add a highlight feature if needed.
+                    Promise.all(promises).then(async (results) => {
+                        let strokeColor = null;
+                        let strokeDashStyle = "solid";
+                        if (!this.#DISABLE_CLOSED_PLACES && results.some((res) => res.permclosed)) {
+                            if (/^(\[|\()?(permanently )?closed(\]|\)| -)/i.test(venue.name) ||
+                                /(\(|- |\[)(permanently )?closed(\)|\])?$/i.test(venue.name)) {
+                                strokeDashStyle = _a.isPointVenue(venue) ? "2 6" : "2 16";
+                            }
+                            strokeColor = "#F00";
+                        }
+                        else if (results.some((res) => this.#isLinkTooFar(res, venue))) {
+                            strokeColor = "#0FF";
+                        }
+                        else if (!this.#DISABLE_CLOSED_PLACES &&
+                            this.#showTempClosedPOIs &&
+                            results.some((res) => res.tempclosed)) {
+                            if (/^(\[|\()?(temporarily )?closed(\]|\)| -)/i.test(venue.name) ||
+                                /(\(|- |\[)(temporarily )?closed(\)|\])?$/i.test(venue.name)) {
+                                strokeDashStyle = _a.isPointVenue(venue) ? "2 6" : "2 16";
+                            }
+                            strokeColor = "#FD3";
+                        }
+                        else if (results.some((res) => res.notFound)) {
+                            strokeColor = "#F0F";
+                        }
+                        if (strokeColor && layerVisible && runId === this.#processRunId) {
+                            const style = {
+                                strokeWidth: _a.isPointVenue(venue) ? 4 : 12,
+                                strokeColor,
+                                strokeDashStyle,
+                                pointRadius: 15,
+                            };
+                            const feature = _a.isPointVenue(venue)
+                                ? this.trf.point(venue.geometry.coordinates, {
+                                    styleName: "placeStyle",
+                                    style: style,
+                                }, { id: `place_${venue.id}` })
+                                : this.trf.polygon(venue.geometry.coordinates, {
+                                    styleName: "placeStyle",
+                                    style: style,
+                                }, { id: `place_${venue.id}` });
+                            await this.sdk.Map.addFeaturesToLayer({ features: [feature], layerName: this.#mapLayer });
+                        }
+                    }).catch(() => {
+                        // Timeout: Google hasn't called getDetails for this venue yet — suppress silently.
+                    });
                 }
-                catch (ex) {
-                    console.error("PIE (Google Link Enhancer) error:", ex);
+                if (runId !== this.#processRunId) return;
+                // Proactively fetch Google data for venues not yet in cache.
+                // When responses arrive the interceptor populates the cache and
+                // triggers another #processPlaces pass to render the highlights.
+                // Skip prefetch when the layer is hidden — sidebar coloring works
+                // reactively via the interceptor, so there's no benefit fetching
+                // data for rings that aren't being displayed.
+                if (layerVisible) {
+                    this.#prefetchPlaceData([...uncachedIds]);
                 }
+            }
+            catch (ex) {
+                console.error("PIE (Google Link Enhancer) error:", ex);
+            }
         }
         // Proactively fetches Google place data for each uncached place ID so that
         // GLE can highlight closed/far venues in the viewport without requiring user selection.
@@ -572,7 +606,7 @@ const SDKGoogleLinkEnhancer = (() => {
         }
         static #onMapMouseenter(event) {
             // If the point isn't destroyed yet, destroy it when mousing over the map.
-            event.data.#destroyPoint();
+            event.data.#destroyPoint().catch((e) => console.error("PIE (Google Link Enhancer) error:", e));
         }
         async #formatLinkElements() {
             // Wait for React to finish rendering external provider elements into the DOM
@@ -581,22 +615,23 @@ const SDKGoogleLinkEnhancer = (() => {
 
             const $links = $("#edit-panel").find(this.#EXT_PROV_ELEM_QUERY);
             if ($links.length) {
-                const existingLinks = _a.#getExistingLinks(this.sdk);
+                const existingLinks = await _a.#getExistingLinks(this.sdk);
                 // fetch all links first
                 const promises = [];
                 const extProvElements = [];
-                $links.each((ix, linkEl) => {
+                // for...of instead of .each(): the body awaits, and .each() would ignore those promises.
+                for (const linkEl of $links.toArray()) {
                     const $linkEl = $(linkEl);
                     extProvElements.push($linkEl);
-                    const id = this.#getIdFromElement($linkEl);
+                    const id = await this.#getIdFromElement($linkEl);
                     promises.push(id ? this.linkCache.getPlace(id) : Promise.resolve(null));
-                });
+                }
                 const results = await Promise.allSettled(promises);
                 const links = results.map((res) => (res.status === "fulfilled" ? res.value : null));
-                extProvElements.forEach(($extProvElem, i) => {
-                    const id = this.#getIdFromElement($extProvElem);
+                for (const [i, $extProvElem] of extProvElements.entries()) {
+                    const id = await this.#getIdFromElement($extProvElem);
                     if (!id)
-                        return;
+                        continue;
                     const link = links[i];
                     if (existingLinks[id] && existingLinks[id].count > 1 && existingLinks[id].isThisVenue) {
                         setTimeout(() => {
@@ -630,9 +665,9 @@ const SDKGoogleLinkEnhancer = (() => {
                         }
                         else {
                             let selection;
-                            try { selection = this.sdk.Editing.getSelection(); } catch (e) { selection = null; }
+                            try { selection = await this.sdk.Editing.getSelection(); } catch (e) { selection = null; }
                             if (selection?.objectType === "venue") {
-                                const venue = this.sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
+                                const venue = await this.sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
                                 if (venue && this.#isLinkTooFar(link, venue)) {
                                     $extProvElem
                                         .find(this.#EXT_PROV_ELEM_CONTENT_QUERY)
@@ -649,10 +684,10 @@ const SDKGoogleLinkEnhancer = (() => {
                             }
                         }
                     }
-                });
+                }
             }
         }
-        static #getExistingLinks(sdk = undefined) {
+        static async #getExistingLinks(sdk = undefined) {
             if (!sdk) {
                 const msg = "SDK Is Not Available";
                 console.error(msg);
@@ -661,14 +696,14 @@ const SDKGoogleLinkEnhancer = (() => {
             const existingLinks = {};
             let selectedVenueId = null;
             try {
-                const selection = sdk.Editing.getSelection();
+                const selection = await sdk.Editing.getSelection();
                 if (selection?.objectType === "venue") {
                     selectedVenueId = selection.ids[0];
                 }
             } catch (e) {
                 selectedVenueId = null;
             }
-            for (const venue of sdk.DataModel.Venues.getAll()) {
+            for (const venue of await sdk.DataModel.Venues.getAll()) {
                 const isThisVenue = selectedVenueId !== null && venue.id === selectedVenueId;
                 const thisPlaceIDs = [];
                 for (const provID of venue.externalProviderIds) {
@@ -690,16 +725,22 @@ const SDKGoogleLinkEnhancer = (() => {
             }
             return existingLinks;
         }
+        // Logs errors from fire-and-forget async work (event handlers, timers) instead of leaving them unhandled.
+        #logError(e) {
+            console.error("PIE (Google Link Enhancer) error:", e);
+        }
         // Remove the POI point from the map.
-        #destroyPoint() {
+        async #destroyPoint() {
             if (this.#ptFeature) {
-                this.sdk.Map.removeFeaturesFromLayer({ featureIds: [this.#ptFeature.id, this.#lineFeature.id], layerName: this.#mapLayer });
+                // Clear the fields before awaiting so a second call can't try to remove the same features.
+                const featureIds = [this.#ptFeature.id, this.#lineFeature.id];
                 this.#ptFeature = null;
                 this.#lineFeature = null;
+                await this.sdk.Map.removeFeaturesFromLayer({ featureIds, layerName: this.#mapLayer });
             }
         }
-        #getOLMapExtent() {
-            return this.sdk.Map.getMapExtent();
+        async #getOLMapExtent() {
+            return await this.sdk.Map.getMapExtent();
         }
         // Add the POI point to the map.
         async #addPoint(id) {
@@ -711,17 +752,20 @@ const SDKGoogleLinkEnhancer = (() => {
                     const coord = link.loc;
                     const poiPt = this.trf.point([coord.lng, coord.lat]);
                     let selection;
-                    try { selection = this.sdk.Editing.getSelection(); } catch (e) { selection = null; }
+                    try { selection = await this.sdk.Editing.getSelection(); } catch (e) { selection = null; }
                     let placeGeom;
                     if (selection?.objectType === "venue") {
-                        const v = this.sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
+                        const v = await this.sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
                         placeGeom = v?.geometry && this.trf.centroid(v?.geometry)?.geometry;
                     }
                     else {
                         return;
                     }
+                    // The selected place can change or disappear while we awaited the SDK above.
+                    if (!placeGeom)
+                        return;
                     const placePt = this.trf.point(placeGeom.coordinates);
-                    const ext = this.#getOLMapExtent();
+                    const ext = await this.#getOLMapExtent();
                     const lsBounds = this.trf.lineString([
                         [ext[0], ext[3]],
                         [ext[0], ext[1]],
@@ -745,7 +789,7 @@ const SDKGoogleLinkEnhancer = (() => {
                         let unitConversion;
                         let unit1;
                         let unit2;
-                        if (this.sdk.Settings.getUserSettings().isImperial) {
+                        if ((await this.sdk.Settings.getUserSettings()).isImperial) {
                             distance *= 3.28084;
                             unitConversion = 5280;
                             unit1 = " ft";
@@ -766,7 +810,7 @@ const SDKGoogleLinkEnhancer = (() => {
                             label = Math.round(distance) + unit1;
                         }
                     }
-                    this.#destroyPoint(); // Just in case it still exists.
+                    await this.#destroyPoint(); // Just in case it still exists.
                     this.#ptFeature = this.trf.point(poiPt.geometry.coordinates, {
                         styleName: "googlePlacePointStyle",
                         style: {
@@ -792,7 +836,7 @@ const SDKGoogleLinkEnhancer = (() => {
                             fontSize: "18",
                         },
                     }, { id: `LsLine_${lsLine.toString()}` });
-                    this.sdk.Map.addFeaturesToLayer({ features: [this.#ptFeature, this.#lineFeature], layerName: this.#mapLayer });
+                    await this.sdk.Map.addFeaturesToLayer({ features: [this.#ptFeature, this.#lineFeature], layerName: this.#mapLayer });
                     this.#timeoutDestroyPoint();
                 }
             }
@@ -801,20 +845,26 @@ const SDKGoogleLinkEnhancer = (() => {
         #timeoutDestroyPoint() {
             if (this.#timeoutID > 0)
                 clearTimeout(this.#timeoutID);
-            this.#timeoutID = setTimeout(() => this.#destroyPoint(), 4000);
+            this.#timeoutID = setTimeout(() => this.#destroyPoint().catch((e) => this.#logError(e)), 4000);
         }
-        #getIdFromElement($el) {
+        async #getIdFromElement($el) {
             const providerIndex = $el.parent().children().toArray().indexOf($el[0]);
             let selection;
-            try { selection = this.sdk.Editing.getSelection(); } catch (e) { return null; }
+            try { selection = await this.sdk.Editing.getSelection(); } catch (e) { return null; }
             if (!selection || selection.objectType !== "venue") return null;
-            const venue = this.sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
+            const venue = await this.sdk.DataModel.Venues.getById({ venueId: selection.ids[0] });
             return venue?.externalProviderIds?.[providerIndex] ?? null;
         }
         #addHoverEvent($el) {
             $el.off("mouseenter.gle mouseleave.gle")
-                .on("mouseenter.gle", () => this.#addPoint(this.#getIdFromElement($el)))
-                .on("mouseleave.gle", () => this.#destroyPoint());
+                .on("mouseenter.gle", async () => {
+                    try {
+                        await this.#addPoint(await this.#getIdFromElement($el));
+                    } catch (e) {
+                        this.#logError(e);
+                    }
+                })
+                .on("mouseleave.gle", () => this.#destroyPoint().catch((e) => this.#logError(e)));
         }
         #interceptGooglePlacesAPIs() {
             // --- Legacy PlacesService.getDetails interceptor ---

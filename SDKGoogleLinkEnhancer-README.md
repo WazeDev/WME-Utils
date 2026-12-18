@@ -4,7 +4,7 @@
 
 **Authors:** MapOMatic, karlsosha, JS55CT, WazeDev group
 **License:** GNU GPLv3
-**Latest Version:** 2026.03.23.00
+**Latest Version:** 2026.12.18.0
 
 ---
 
@@ -84,7 +84,7 @@
 ## Requirements
 
 - **Dependencies:**
-  - WME SDK (passed to constructor by WMEPIE script)
+  - WME SDK (passed to constructor by WMEPIE script). Works with an SDK initialized in `mode: 'async'`, which is the recommended setup; a sync-mode SDK also works because `await` accepts plain values.
   - Turf.js v7+ (passed to constructor by WMEPIE script)
   - jQuery (provided by WME)
   - Google Maps JS API (with "places" library; loaded by WME)
@@ -232,8 +232,8 @@ const GLE = new SDKGoogleLinkEnhancer(sdk, turf, { layerName: 'My Script - GLE' 
 
 #### Methods
 
-- **`GLE.enable()`** — Activates the enhancer: installs the API interceptor, starts listening for venue changes, and runs an initial map scan.
-- **`GLE.disable()`** — Deactivates the enhancer: removes all map features and event listeners, cancels any pending debounce timer.
+- **`GLE.enable()`** — Activates the enhancer: installs the API interceptor, starts listening for venue changes, and runs an initial map scan. Synchronous.
+- **`GLE.disable()`** — Async; returns a Promise. Deactivates the enhancer: removes all map features and event listeners, cancels any pending debounce timer. `await` it if you need to know when removal has finished.
 
 ---
 
@@ -277,4 +277,5 @@ A: No. WME loads all keys and libraries for you.
 | Multiple overlays/flicker             | Conflicting scripts — disable all but one GLE/monkey-patched script.             |
 | No highlights but sidebar colors work | The highlight layer is hidden. Toggle it on in the WME Layers panel.             |
 | Layer missing                         | Ensure your code calls the constructor before calling `.enable()`.               |
+| "already exists" in console           | Expected on a script re-run in the same page; GLE reuses the layer.              |
 | Console errors                        | Please report with a screenshot/log.                                             |
